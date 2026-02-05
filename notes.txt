@@ -1,0 +1,817 @@
+
+
+
+===================================================================================
+===================================================================================
+instruments.ts
+===================================================================================
+===================================================================================
+// src/config/instruments.ts
+import { createClient } from '@supabase/supabase-js';
+
+export type InstrumentConfig = {
+  id: string;             // uuid en Supabase
+  symbol: string;         // EURUSD, XAUUSD, etc. (interno)
+  providerSymbol: string; // símbolo en proveedor (EUR/USD, XAU/USD, etc.)
+  dataSource: string;     // 'twelvedata', 'otro', etc.
+
+  digits: number;         // decimales del precio (5 en EURUSD, 3 en USDJPY, etc.)
+  spreadMinPips?: number | null; // spread mínimo en PIPS
+  spreadMaxPips?: number | null; // spread máximo en PIPS (opcional)
+};
+
+type DbInstrumentRow = {
+  id: string;
+  symbol: string;
+  feed_symbol: string | null;
+  data_source: string | null;
+  is_trading_enabled: boolean | null;
+  is_visible: boolean | null;
+  digits: number | null;
+  spread_min: number | null;
+  spread_max: number | null;
+};
+
+export function createSupabaseClient() {
+  const url = process.env.SUPABASE_URL;
+  const key =
+    process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
+
+  if (!url || !key) {
+    throw new Error(
+      'Faltan SUPABASE_URL y/o SUPABASE_SERVICE_ROLE_KEY / SUPABASE_ANON_KEY en las variables de entorno'
+    );
+  }
+
+  return createClient(url, key);
+}
+
+export async function loadInstrumentsFromSupabase(): Promise<InstrumentConfig[]> {
+  const supabase = createSupabaseClient();
+
+  const { data, error } = await supabase
+    .from('instruments')
+    .select(
+      `
+      id,
+      symbol,
+      feed_symbol,
+      data_source,
+      is_trading_enabled,
+      is_visible,
+      digits,
+      spread_min,
+      spread_max
+    `
+    );
+
+  if (error) {
+    console.error('[Instruments] Error consultando Supabase:', error);
+    throw error;
+  }
+
+  const rows = (data || []) as DbInstrumentRow[];
+
+  const filtered = rows.filter(
+    (row) => row.is_trading_enabled !== false && row.is_visible !== false
+  );
+
+  const instruments: InstrumentConfig[] = filtered
+    .map((row) => {
+      const providerSymbol = row.feed_symbol || row.symbol;
+      const dataSource = (row.data_source || 'twelvedata').toLowerCase();
+
+      if (!providerSymbol) return null;
+
+      const digits = Number(row.digits ?? 0) || 5; // default 5 si no hay nada
+      const spreadMinPips =
+        row.spread_min !== null && row.spread_min !== undefined
+          ? Number(row.spread_min)
+          : null;
+      const spreadMaxPips =
+        row.spread_max !== null && row.spread_max !== undefined
+          ? Number(row.spread_max)
+          : null;
+
+      return {
+        id: row.id,
+        symbol: row.symbol,
+        providerSymbol,
+        dataSource,
+        digits,
+        spreadMinPips,
+        spreadMaxPips,
+      };
+    })
+    .filter(Boolean) as InstrumentConfig[];
+
+  console.log(
+    '[Instruments] Cargados desde Supabase:',
+    instruments.map(
+      (i) =>
+        `${i.symbol} -> ${i.providerSymbol} [${i.dataSource}] digits=${i.digits} spread_min=${i.spreadMinPips} spread_max=${i.spreadMaxPips}`
+    )
+  );
+
+  return instruments;
+}
+
+
+
+
+
+
+
+===================================================================================
+===================================================================================
+dummyProvider.ts
+===================================================================================
+===================================================================================
+// src/providers/dummyProvider.ts
+import { InstrumentConfig } from '../config/instruments';
+import { PriceEngine } from '../priceEngine';
+
+export function startDummyProvider(
+  engine: PriceEngine,
+  instruments: InstrumentConfig[]
+) {
+  console.log('[DummyProvider] Iniciando feed simulado...');
+
+  const base: Record<string, number> = {};
+
+  instruments.forEach((inst) => {
+    base[inst.symbol] = Math.random() + 1;
+  });
+
+  setInterval(() => {
+    instruments.forEach((inst) => {
+      const mid = base[inst.symbol] + (Math.random() - 0.5) * 0.001;
+      base[inst.symbol] = mid;
+
+      const spread = 0.0002;
+      const bid = Number((mid - spread / 2).toFixed(5));
+      const ask = Number((mid + spread / 2).toFixed(5));
+
+      engine.updatePrice(inst.symbol, bid, ask);
+    });
+  }, 500);
+}
+
+
+
+
+
+
+
+
+===================================================================================
+===================================================================================
+twelveDataProvider.ts
+===================================================================================
+===================================================================================
+// src/providers/twelveDataProvider.ts
+import WebSocket from 'ws';
+import { PriceEngine } from '../priceEngine';
+import {
+  InstrumentConfig,
+  loadInstrumentsFromSupabase,
+} from '../config/instruments';
+
+const TWELVE_WS_BASE = 'wss://ws.twelvedata.com/v1/quotes/price';
+
+// pipSize según digits:
+// digits=5  -> pip=0.0001
+// digits=4  -> pip=0.001
+// digits=3  -> pip=0.01
+function pipSizeFromDigits(digits: number): number {
+  if (!digits || digits <= 0) return 0;
+  return Math.pow(10, -(digits - 1));
+}
+
+function roundToDigits(price: number, digits: number): number {
+  if (!Number.isFinite(price)) return price;
+  if (!digits || digits < 0) return price;
+  const factor = Math.pow(10, digits);
+  return Math.round(price * factor) / factor;
+}
+
+function applySpreadMarkup(
+  inst: InstrumentConfig,
+  bidRaw: number,
+  askRaw: number
+): { bid: number; ask: number; spreadApplied: number } {
+  const digits = inst.digits || 0;
+  const pipSize = pipSizeFromDigits(digits);
+
+  const rawSpread = askRaw - bidRaw;
+
+  let minSpread = 0;
+  let maxSpread = Infinity;
+
+  if (pipSize > 0 && inst.spreadMinPips != null) {
+    minSpread = inst.spreadMinPips * pipSize;
+  }
+  if (pipSize > 0 && inst.spreadMaxPips != null) {
+    maxSpread = inst.spreadMaxPips * pipSize;
+  }
+
+  let targetSpread = rawSpread;
+
+  // Garantizar al menos el spread mínimo configurado
+  if (minSpread > 0) {
+    targetSpread = Math.max(targetSpread, minSpread);
+  }
+
+  // Opcional: no pasarse del spread_max si está definido
+  if (maxSpread !== Infinity) {
+    targetSpread = Math.min(targetSpread, maxSpread);
+  }
+
+  if (!Number.isFinite(targetSpread) || targetSpread <= 0) {
+    // fallback a spread crudo
+    targetSpread = rawSpread > 0 ? rawSpread : 0;
+  }
+
+  // Centramos el spread alrededor del mid
+  const mid = (bidRaw + askRaw) / 2 || bidRaw || askRaw;
+  let bid = mid - targetSpread / 2;
+  let ask = mid + targetSpread / 2;
+
+  // Redondear al número de dígitos del instrumento
+  bid = roundToDigits(bid, digits);
+  ask = roundToDigits(ask, digits);
+
+  return { bid, ask, spreadApplied: ask - bid };
+}
+
+export function startTwelveDataProvider(
+  engine: PriceEngine,
+  initialInstruments: InstrumentConfig[]
+) {
+  const apiKey = process.env.TWELVE_DATA_API_KEY;
+
+  if (!apiKey) {
+    console.error('[TwelveData] Falta TWELVE_DATA_API_KEY en variables de entorno');
+    throw new Error('TWELVE_DATA_API_KEY is required');
+  }
+
+  let twelveInstruments: InstrumentConfig[] = initialInstruments.filter(
+    (i) => i.dataSource.toLowerCase() === 'twelvedata'
+  );
+
+  const subscribedSymbols = new Set<string>();
+
+  let ws: WebSocket | null = null;
+  let heartbeatInterval: NodeJS.Timeout | null = null;
+  let reconnectTimeout: NodeJS.Timeout | null = null;
+  let reloadInterval: NodeJS.Timeout | null = null;
+
+  const wsUrl = `${TWELVE_WS_BASE}?apikey=${apiKey}`;
+
+  const sendHeartbeat = () => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ action: 'heartbeat' }));
+    }
+  };
+
+  const clearTimers = () => {
+    if (heartbeatInterval) {
+      clearInterval(heartbeatInterval);
+      heartbeatInterval = null;
+    }
+    if (reconnectTimeout) {
+      clearTimeout(reconnectTimeout);
+      reconnectTimeout = null;
+    }
+    if (reloadInterval) {
+      clearInterval(reloadInterval);
+      reloadInterval = null;
+    }
+  };
+
+  const scheduleReconnect = () => {
+    if (reconnectTimeout) return;
+    console.log('[TwelveData] Reintentando conexión en 5s...');
+    reconnectTimeout = setTimeout(() => {
+      reconnectTimeout = null;
+      connect();
+    }, 5000);
+  };
+
+  const subscribeMissingSymbols = () => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+    const missing = twelveInstruments
+      .map((i) => i.providerSymbol)
+      .filter((sym) => !!sym && !subscribedSymbols.has(sym));
+
+    if (!missing.length) return;
+
+    console.log('[TwelveData] Suscribiendo nuevos símbolos:', missing);
+
+    ws.send(
+      JSON.stringify({
+        action: 'subscribe',
+        params: {
+          symbols: missing.join(','),
+        },
+      })
+    );
+  };
+
+  const reloadInstrumentsFromSupabase = async () => {
+    try {
+      const all = await loadInstrumentsFromSupabase();
+      const updated = all.filter(
+        (i) => i.dataSource.toLowerCase() === 'twelvedata'
+      );
+
+      const oldSet = new Set(twelveInstruments.map((i) => i.providerSymbol));
+      const newSet = new Set(updated.map((i) => i.providerSymbol));
+
+      const added: string[] = [];
+      for (const s of newSet) {
+        if (!oldSet.has(s)) added.push(s);
+      }
+
+      if (added.length) {
+        console.log(
+          '[TwelveData] Detectados instrumentos nuevos en Supabase:',
+          added
+        );
+      }
+
+      twelveInstruments = updated;
+
+      subscribeMissingSymbols();
+    } catch (err) {
+      console.error('[TwelveData] Error recargando instrumentos desde Supabase:', err);
+    }
+  };
+
+  const connect = () => {
+    console.log('[TwelveData] Conectando a', wsUrl);
+    ws = new WebSocket(wsUrl);
+
+    ws.on('open', () => {
+      console.log(
+        '[TwelveData] Conexión abierta. Suscribiendo instrumentos actuales...'
+      );
+
+      if (heartbeatInterval) clearInterval(heartbeatInterval);
+      heartbeatInterval = setInterval(sendHeartbeat, 10_000);
+
+      if (!reloadInterval) {
+        reloadInterval = setInterval(reloadInstrumentsFromSupabase, 30_000);
+      }
+
+      subscribeMissingSymbols();
+    });
+
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString());
+
+        if (msg.event === 'subscribe-status') {
+          if (msg.status === 'ok') {
+            const ok = Array.isArray(msg.success) ? msg.success : [];
+            for (const item of ok) {
+              const sym = item.symbol as string;
+              if (sym) subscribedSymbols.add(sym);
+            }
+
+            console.log(
+              '[TwelveData] Suscripción OK:',
+              ok.map((s: any) => s.symbol)
+            );
+          } else {
+            console.error('[TwelveData] Error en suscripción:', msg);
+          }
+          return;
+        }
+
+        if (msg.event === 'heartbeat') {
+          return;
+        }
+
+        if (msg.event === 'price') {
+          const providerSymbol = msg.symbol as string | undefined;
+          if (!providerSymbol) return;
+
+          const inst = twelveInstruments.find(
+            (i) => i.providerSymbol === providerSymbol
+          );
+          if (!inst) return;
+
+          const bidRaw = Number(msg.bid ?? msg.price);
+          const askRaw = Number(msg.ask ?? msg.price);
+
+          if (!Number.isFinite(bidRaw) || !Number.isFinite(askRaw)) return;
+
+          const { bid, ask, spreadApplied } = applySpreadMarkup(
+            inst,
+            bidRaw,
+            askRaw
+          );
+
+          // Opcional: log
+          // console.log(`[${inst.symbol}] raw=${bidRaw}/${askRaw} broker=${bid}/${ask} spread=${spreadApplied}`);
+
+          engine.updatePrice(inst.symbol, bid, ask);
+          return;
+        }
+      } catch (err) {
+        console.error('[TwelveData] Error parseando mensaje WS:', err);
+      }
+    });
+
+    ws.on('close', (code, reason) => {
+      console.warn('[TwelveData] Conexión cerrada:', code, reason.toString());
+      clearTimers();
+      scheduleReconnect();
+    });
+
+    ws.on('error', (err) => {
+      console.error('[TwelveData] Error WebSocket:', err);
+      try {
+        ws?.close();
+      } catch {
+        // ignore
+      }
+    });
+  };
+
+  reloadInstrumentsFromSupabase().finally(() => {
+    connect();
+  });
+}
+
+
+
+
+
+
+
+
+
+
+===================================================================================
+===================================================================================
+httpServer.ts
+===================================================================================
+===================================================================================
+import Fastify from 'fastify';
+import cors from '@fastify/cors';
+import { PriceEngine } from './priceEngine';
+
+export function createHttpServer(engine: PriceEngine) {
+  const app = Fastify({ logger: false });
+
+  // CORS para que Vue (5173, etc.) pueda llamar al 5055
+  app.register(cors, {
+    origin: '*',
+  });
+
+  app.get('/health', async () => {
+    return { ok: true };
+  });
+
+  app.get('/prices', async () => {
+    return engine.getAllPrices();
+  });
+
+  app.get('/prices/:symbol', async (request, reply) => {
+    const symbol = (request.params as any).symbol.toUpperCase();
+    const tick = engine.getPrice(symbol);
+
+    if (!tick) {
+      reply.code(404);
+      return { error: 'Symbol not found' };
+    }
+    return tick;
+  });
+
+  return app;
+}
+
+
+
+
+
+
+
+
+===================================================================================
+===================================================================================
+index.ts
+===================================================================================
+===================================================================================
+// src/index.ts
+import { PriceEngine } from './priceEngine';
+import { createHttpServer } from './httpServer';
+import { startWebsocketServer } from './websocketServer';
+import { startDummyProvider } from './providers/dummyProvider';
+import { startTwelveDataProvider } from './providers/twelveDataProvider';
+import { loadInstrumentsFromSupabase, InstrumentConfig } from './config/instruments';
+import { startQuotesPersister } from './quotesPersister';
+import 'dotenv/config';
+
+type ProviderName = 'dummy' | 'twelvedata';
+
+function startProvider(
+  name: ProviderName,
+  engine: PriceEngine,
+  instruments: InstrumentConfig[]
+) {
+  switch (name) {
+    case 'twelvedata':
+      console.log('[Main] Usando provider: TwelveData');
+      startTwelveDataProvider(engine, instruments);
+      break;
+
+    case 'dummy':
+    default:
+      console.log('[Main] Usando provider: Dummy');
+      startDummyProvider(engine, instruments);
+      break;
+  }
+}
+
+async function main() {
+  const PORT = Number(process.env.PORT || 5055);
+  const providerEnv = (process.env.PRICE_PROVIDER || 'dummy') as ProviderName;
+
+  // 1) Cargar instrumentos desde Supabase
+  const instruments = await loadInstrumentsFromSupabase();
+  if (!instruments.length) {
+    throw new Error('No se cargó ningún instrumento desde Supabase');
+  }
+
+  // 2) Crear engine
+  const engine = new PriceEngine();
+
+  // 👉 NUEVO: empezar a guardar precios en instrument_quotes
+  startQuotesPersister(engine, instruments);
+
+  // 3) HTTP Server (Fastify)
+  const app = createHttpServer(engine);
+  await app.listen({ port: PORT, host: '0.0.0.0' });
+  console.log(`[PriceEngine] HTTP escuchando en http://localhost:${PORT}`);
+
+  // 4) WebSocket interno
+  startWebsocketServer(app.server, engine);
+  console.log(`[WS] WebSocket escuchando en ws://localhost:${PORT}/stream`);
+
+  // 5) Provider real
+  startProvider(providerEnv, engine, instruments);
+}
+
+main().catch((err) => {
+  console.error('Error al iniciar PriceEngine:', err);
+  process.exit(1);
+});
+
+
+
+
+
+
+
+
+
+===================================================================================
+===================================================================================
+priceEngine.ts
+===================================================================================
+===================================================================================
+export type PriceTick = {
+  symbol: string;
+  bid: number;
+  ask: number;
+  last: number;
+  timestamp: number;
+};
+
+export class PriceEngine {
+  private prices = new Map<string, PriceTick>();
+  private listeners: ((tick: PriceTick) => void)[] = [];
+
+  updatePrice(symbol: string, bid: number, ask: number) {
+    const now = Date.now();
+    const last = (bid + ask) / 2;
+
+    const tick: PriceTick = { symbol, bid, ask, last, timestamp: now };
+    this.prices.set(symbol, tick);
+
+    this.listeners.forEach((fn) => fn(tick));
+  }
+
+  getAllPrices() {
+    return Array.from(this.prices.values());
+  }
+
+  getPrice(symbol: string) {
+    return this.prices.get(symbol);
+  }
+
+  onTick(listener: (tick: PriceTick) => void) {
+    this.listeners.push(listener);
+  }
+}
+
+
+
+
+
+
+
+
+===================================================================================
+===================================================================================
+quotesPersister.ts
+===================================================================================
+===================================================================================
+// src/quotesPersister.ts
+import { PriceEngine, PriceTick } from './priceEngine';
+import { InstrumentConfig, createSupabaseClient } from './config/instruments';
+
+type PendingQuote = {
+  instrument_id: string;
+  bid: number;
+  ask: number;
+  last: number;
+  spread: number;
+  updated_at: string;
+};
+
+export function startQuotesPersister(
+  engine: PriceEngine,
+  instruments: InstrumentConfig[]
+) {
+  const supabase = createSupabaseClient();
+
+  // Mapa rápido: symbol -> instrument_id
+  const symbolToId = new Map<string, string>();
+  instruments.forEach((inst) => {
+    symbolToId.set(inst.symbol, inst.id);
+  });
+
+  // Buffer en memoria de la última cotización por símbolo
+  const pending = new Map<string, PendingQuote>();
+
+  // Escuchamos todos los ticks del engine
+  engine.onTick((tick: PriceTick) => {
+    const instrumentId = symbolToId.get(tick.symbol);
+    if (!instrumentId) return;
+
+    const spread = tick.ask - tick.bid;
+
+    pending.set(tick.symbol, {
+      instrument_id: instrumentId,
+      bid: tick.bid,
+      ask: tick.ask,
+      last: tick.last,
+      spread,
+      updated_at: new Date(tick.timestamp).toISOString(),
+    });
+  });
+
+  // Cada X ms mandamos a Supabase lo que haya (throttle)
+  const FLUSH_INTERVAL_MS = 1000; // 1 segundo. Puedes subirlo o bajarlo.
+
+  setInterval(async () => {
+    if (pending.size === 0) return;
+
+    const batch = Array.from(pending.values());
+    pending.clear();
+
+    try {
+      const { error } = await supabase
+        .from('instrument_quotes')
+        .upsert(batch, { onConflict: 'instrument_id' });
+
+      if (error) {
+        console.error('[QuotesPersister] Error guardando en instrument_quotes:', error);
+      }
+    } catch (err) {
+      console.error('[QuotesPersister] Error inesperado al guardar quotes:', err);
+    }
+  }, FLUSH_INTERVAL_MS);
+
+  console.log(
+    '[QuotesPersister] Iniciado. Guardando último precio en instrument_quotes cada',
+    FLUSH_INTERVAL_MS,
+    'ms cuando haya cambios.'
+  );
+}
+
+
+
+
+
+
+
+===================================================================================
+===================================================================================
+websocketServer.ts
+===================================================================================
+===================================================================================
+
+import { WebSocketServer, WebSocket } from 'ws';
+import { Server } from 'http';
+import { PriceEngine, PriceTick } from './priceEngine';
+
+type Client = {
+  socket: WebSocket;
+  subscribedSymbols: Set<string>;
+};
+export function startWebsocketServer(httpServer: Server, engine: PriceEngine) {
+  const wss = new WebSocketServer({
+    server: httpServer,
+    path: '/stream',
+  });
+  console.log('[WS] WebSocket server escuchando en /stream');
+  const clients = new Set<Client>();
+  wss.on('connection', (ws: WebSocket) => {
+    const client: Client = { socket: ws, subscribedSymbols: new Set() };
+    clients.add(client);
+    console.log('[WS] Cliente conectado. Total:', clients.size);
+    ws.on('message', (data) => {
+      try {
+        const msg = JSON.parse(String(data));
+
+        if (msg.type === 'subscribe' && Array.isArray(msg.symbols)) {
+          client.subscribedSymbols = new Set(msg.symbols.map(String));
+          console.log('[WS] Cliente suscrito a:', [...client.subscribedSymbols]);
+        }
+      } catch (err) {
+        console.error('[WS] Error parseando mensaje:', err);
+      }
+    });
+    ws.on('close', () => {
+      clients.delete(client);
+      console.log('[WS] Cliente desconectado. Total:', clients.size);
+    });
+    // Enviar snapshot inicial
+    ws.send(JSON.stringify({
+      type: 'prices',
+      data: engine.getAllPrices(),
+    }));
+  });
+  // Enviar ticks a los clientees
+  engine.onTick((tick: PriceTick) => {
+    for (const client of clients) {
+      if (client.socket.readyState !== WebSocket.OPEN) continue;
+
+      if (
+        client.subscribedSymbols.size === 0 ||
+        client.subscribedSymbols.has(tick.symbol)
+      ) {
+        client.socket.send(JSON.stringify({
+          type: 'price',
+          data: [tick],
+        }));
+      }
+    }
+  });
+}
+
+
+
+
+
+
+
+
+
+
+
+===================================================================================
+===================================================================================
+package.json
+===================================================================================
+===================================================================================
+
+{
+  "name": "price-engine",
+  "version": "1.0.0",
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "ts-node-dev --respawn --transpile-only src/index.ts",
+    "build": "tsc",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@fastify/cors": "^11.1.0",
+    "@supabase/supabase-js": "^2.86.2",
+    "dotenv": "^17.2.3",
+    "fastify": "^5.6.2",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.19",
+    "@types/ws": "^8.18.1",
+    "ts-node-dev": "^2.0.0",
+    "typescript": "^5.9.3"
+  }
+}
